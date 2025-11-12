@@ -1,0 +1,845 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>BlobDrop - 落ち物パズル</title>
+  <style>
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+    body {
+      font-family: 'Arial', sans-serif;
+      background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      min-height: 100vh;
+      color: #fff;
+    }
+    #game-container {
+      background: rgba(0, 0, 0, 0.3);
+      border-radius: 12px;
+      padding: 20px;
+      box-shadow: 0 8px 32px rgba(0, 0, 0, 0.4);
+    }
+    #game-canvas {
+      display: block;
+      border: 3px solid #fff;
+      border-radius: 8px;
+      background: #1a1a2e;
+    }
+    #mobile-controls {
+      display: none;
+      margin-top: 15px;
+      gap: 10px;
+      justify-content: center;
+      flex-wrap: wrap;
+    }
+    .control-btn {
+      background: rgba(255, 255, 255, 0.2);
+      border: 2px solid #fff;
+      border-radius: 8px;
+      color: #fff;
+      font-size: 18px;
+      font-weight: bold;
+      padding: 15px 20px;
+      cursor: pointer;
+      user-select: none;
+      touch-action: manipulation;
+      transition: all 0.1s;
+    }
+    .control-btn:active {
+      background: rgba(255, 255, 255, 0.4);
+      transform: scale(0.95);
+    }
+    #instructions {
+      margin-top: 20px;
+      padding: 15px;
+      background: rgba(0, 0, 0, 0.3);
+      border-radius: 8px;
+      max-width: 480px;
+    }
+    #instructions h3 {
+      margin-bottom: 10px;
+      font-size: 18px;
+    }
+    #instructions p {
+      margin: 5px 0;
+      font-size: 14px;
+      line-height: 1.6;
+    }
+    @media (max-width: 600px) {
+      #mobile-controls {
+        display: flex;
+      }
+      #game-container {
+        padding: 10px;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div id="game-container">
+    <canvas id="game-canvas" width="480" height="640" aria-label="BlobDrop ゲーム画面"></canvas>
+    <div id="mobile-controls">
+      <button class="control-btn" data-action="left">←</button>
+      <button class="control-btn" data-action="right">→</button>
+      <button class="control-btn" data-action="down">↓</button>
+      <button class="control-btn" data-action="rotate">回転</button>
+      <button class="control-btn" data-action="hard">ハード</button>
+    </div>
+  </div>
+
+  <div id="instructions">
+    <h3>操作方法</h3>
+    <p><strong>PC:</strong> ←→:移動 / ↑/Z:回転 / ↓:速く落とす / スペース:一気に落とす / P:一時停止 / R:リスタート</p>
+    <p><strong>モバイル:</strong> 画面下のボタンをタップ（長押しで連続移動）</p>
+    <p><strong>ルール:</strong> 同じ色のブロブを4個以上くっつけて消そう！連鎖で高得点！</p>
+  </div>
+
+  <script>
+    'use strict';
+
+    // ========== 定数定義 ==========
+    const COLS = 6;
+    const ROWS = 12;
+    const BUFFER_ROWS = 2;
+    const TOTAL_ROWS = ROWS + BUFFER_ROWS;
+    const CELL_SIZE = 40;
+    const CANVAS_WIDTH = 480;
+    const CANVAS_HEIGHT = 640;
+    const COLORS = ['#e74c3c', '#2ecc71', '#3498db', '#f1c40f']; // 赤、緑、青、黄
+    const GRAY_COLOR = '#95a5a6'; // おじゃまブロブ
+    const FALL_SPEED = 800; // ミリ秒
+    const FAST_FALL_SPEED = 80;
+    const LOCK_DELAY = 500;
+    const CHAIN_DELAY = 600;
+    const GRAVITY_DELAY = 100;
+
+    // ========== ユーティリティ ==========
+    class AudioManager {
+      constructor() {
+        this.enabled = true;
+        this.ctx = null;
+        try {
+          this.ctx = new (window.AudioContext || window.webkitAudioContext)();
+        } catch(e) {
+          console.warn('Web Audio not available');
+        }
+      }
+
+      beep(freq = 440, duration = 100) {
+        if (!this.enabled || !this.ctx) return;
+        const osc = this.ctx.createOscillator();
+        const gain = this.ctx.createGain();
+        osc.connect(gain);
+        gain.connect(this.ctx.destination);
+        osc.frequency.value = freq;
+        gain.gain.value = 0.1;
+        osc.start();
+        osc.stop(this.ctx.currentTime + duration / 1000);
+      }
+
+      playErase() {
+        this.beep(523, 100);
+      }
+
+      playChain(level) {
+        this.beep(523 + level * 100, 150);
+      }
+
+      playLock() {
+        this.beep(220, 50);
+      }
+
+      toggle() {
+        this.enabled = !this.enabled;
+      }
+    }
+
+    // ========== ピース ==========
+    class Piece {
+      constructor(colors = COLORS) {
+        this.colorPalette = colors;
+        this.reset();
+      }
+
+      reset() {
+        this.x = Math.floor(COLS / 2) - 1;
+        this.y = -2;
+        this.rotation = 0; // 0:縦(下が軸), 1:右, 2:上, 3:左
+        this.colors = [
+          this.colorPalette[Math.floor(Math.random() * this.colorPalette.length)],
+          this.colorPalette[Math.floor(Math.random() * this.colorPalette.length)]
+        ];
+      }
+
+      getCells() {
+        const offsets = [
+          [[0, 0], [0, -1]], // 縦: 軸が下
+          [[0, 0], [1, 0]],  // 右: 軸が左
+          [[0, 0], [0, 1]],  // 上: 軸が上
+          [[0, 0], [-1, 0]]  // 左: 軸が右
+        ];
+        const off = offsets[this.rotation];
+        return [
+          { x: this.x + off[0][0], y: this.y + off[0][1], color: this.colors[0] },
+          { x: this.x + off[1][0], y: this.y + off[1][1], color: this.colors[1] }
+        ];
+      }
+    }
+
+    // ========== フィールド ==========
+    class Field {
+      constructor() {
+        this.grid = Array(TOTAL_ROWS).fill(null).map(() => Array(COLS).fill(null));
+      }
+
+      isEmpty(x, y) {
+        if (x < 0 || x >= COLS || y >= TOTAL_ROWS) return false;
+        if (y < 0) return true;
+        return this.grid[y][x] === null;
+      }
+
+      lock(cells) {
+        for (const cell of cells) {
+          if (cell.y >= 0 && cell.y < TOTAL_ROWS && cell.x >= 0 && cell.x < COLS) {
+            this.grid[cell.y][cell.x] = cell.color;
+          }
+        }
+      }
+
+      applyGravity() {
+        let moved = false;
+        for (let x = 0; x < COLS; x++) {
+          let writeY = TOTAL_ROWS - 1;
+          for (let y = TOTAL_ROWS - 1; y >= 0; y--) {
+            if (this.grid[y][x] !== null) {
+              if (writeY !== y) {
+                this.grid[writeY][x] = this.grid[y][x];
+                this.grid[y][x] = null;
+                moved = true;
+              }
+              writeY--;
+            }
+          }
+        }
+        return moved;
+      }
+
+      findClusters() {
+        const visited = Array(TOTAL_ROWS).fill(null).map(() => Array(COLS).fill(false));
+        const clusters = [];
+
+        const dfs = (x, y, color, cluster) => {
+          if (x < 0 || x >= COLS || y < 0 || y >= TOTAL_ROWS) return;
+          if (visited[y][x] || this.grid[y][x] !== color || color === GRAY_COLOR) return;
+          visited[y][x] = true;
+          cluster.push({ x, y });
+          dfs(x + 1, y, color, cluster);
+          dfs(x - 1, y, color, cluster);
+          dfs(x, y + 1, color, cluster);
+          dfs(x, y - 1, color, cluster);
+        };
+
+        for (let y = 0; y < TOTAL_ROWS; y++) {
+          for (let x = 0; x < COLS; x++) {
+            if (!visited[y][x] && this.grid[y][x] !== null && this.grid[y][x] !== GRAY_COLOR) {
+              const cluster = [];
+              dfs(x, y, this.grid[y][x], cluster);
+              if (cluster.length >= 4) {
+                clusters.push(cluster);
+              }
+            }
+          }
+        }
+
+        return clusters;
+      }
+
+      eraseClusters(clusters) {
+        let erased = 0;
+        const toErase = new Set();
+
+        for (const cluster of clusters) {
+          for (const cell of cluster) {
+            toErase.add(`${cell.x},${cell.y}`);
+          }
+        }
+
+        // おじゃまブロブの隣接チェック
+        for (const key of toErase) {
+          const [x, y] = key.split(',').map(Number);
+          [[x+1,y], [x-1,y], [x,y+1], [x,y-1]].forEach(([nx, ny]) => {
+            if (nx >= 0 && nx < COLS && ny >= 0 && ny < TOTAL_ROWS) {
+              if (this.grid[ny][nx] === GRAY_COLOR) {
+                toErase.add(`${nx},${ny}`);
+              }
+            }
+          });
+        }
+
+        for (const key of toErase) {
+          const [x, y] = key.split(',').map(Number);
+          this.grid[y][x] = null;
+          erased++;
+        }
+
+        return erased;
+      }
+
+      addGarbage(count) {
+        for (let i = 0; i < count; i++) {
+          const x = Math.floor(Math.random() * COLS);
+          if (this.grid[0][x] === null) {
+            this.grid[0][x] = GRAY_COLOR;
+          }
+        }
+      }
+
+      isGameOver() {
+        for (let x = 0; x < COLS; x++) {
+          if (this.grid[BUFFER_ROWS][x] !== null) {
+            return true;
+          }
+        }
+        return false;
+      }
+
+      clear() {
+        this.grid = Array(TOTAL_ROWS).fill(null).map(() => Array(COLS).fill(null));
+      }
+    }
+
+    // ========== ゲーム ==========
+    class Game {
+      constructor(canvas) {
+        this.canvas = canvas;
+        this.ctx = canvas.getContext('2d');
+        this.field = new Field();
+        this.currentPiece = null;
+        this.nextPiece = new Piece();
+        this.audio = new AudioManager();
+
+        this.score = 0;
+        this.bestScore = parseInt(localStorage.getItem('blobdrop_best') || '0');
+        this.chainCount = 0;
+        this.currentChain = 0;
+
+        this.state = 'playing'; // playing, paused, gameover, chain_anim
+        this.lastFallTime = 0;
+        this.fallInterval = FALL_SPEED;
+        this.lockTimer = 0;
+        this.chainTimer = 0;
+        this.gravityTimer = 0;
+
+        this.keys = {};
+        this.touches = {};
+
+        this.spawnPiece();
+        this.setupInput();
+        this.lastTime = performance.now();
+        this.animate(this.lastTime);
+      }
+
+      setupInput() {
+        // キーボード
+        document.addEventListener('keydown', (e) => {
+          if (this.state === 'gameover') return;
+
+          if (e.key === 'p' || e.key === 'P') {
+            this.togglePause();
+            return;
+          }
+          if (e.key === 'r' || e.key === 'R') {
+            this.restart();
+            return;
+          }
+          if (e.key === 'm' || e.key === 'M') {
+            this.audio.toggle();
+            return;
+          }
+
+          if (this.state !== 'playing') return;
+
+          if (!this.keys[e.key]) {
+            this.keys[e.key] = true;
+
+            if (e.key === 'ArrowLeft') this.move(-1, 0);
+            else if (e.key === 'ArrowRight') this.move(1, 0);
+            else if (e.key === 'ArrowUp') this.rotate(1);
+            else if (e.key === 'z' || e.key === 'Z') this.rotate(-1);
+            else if (e.key === 'ArrowDown') this.fallInterval = FAST_FALL_SPEED;
+            else if (e.key === ' ') {
+              e.preventDefault();
+              this.hardDrop();
+            }
+          }
+        });
+
+        document.addEventListener('keyup', (e) => {
+          this.keys[e.key] = false;
+          if (e.key === 'ArrowDown') {
+            this.fallInterval = FALL_SPEED;
+          }
+        });
+
+        // タッチ
+        const buttons = document.querySelectorAll('.control-btn');
+        buttons.forEach(btn => {
+          const action = btn.dataset.action;
+
+          let interval = null;
+          const startAction = () => {
+            if (this.state !== 'playing') return;
+
+            if (action === 'left') this.move(-1, 0);
+            else if (action === 'right') this.move(1, 0);
+            else if (action === 'down') this.fallInterval = FAST_FALL_SPEED;
+            else if (action === 'rotate') this.rotate(1);
+            else if (action === 'hard') this.hardDrop();
+
+            if (action === 'left' || action === 'right') {
+              interval = setInterval(() => {
+                if (this.state === 'playing') {
+                  if (action === 'left') this.move(-1, 0);
+                  else if (action === 'right') this.move(1, 0);
+                }
+              }, 150);
+            }
+          };
+
+          const endAction = () => {
+            if (action === 'down') {
+              this.fallInterval = FALL_SPEED;
+            }
+            if (interval) {
+              clearInterval(interval);
+              interval = null;
+            }
+          };
+
+          btn.addEventListener('touchstart', (e) => {
+            e.preventDefault();
+            startAction();
+          });
+
+          btn.addEventListener('touchend', (e) => {
+            e.preventDefault();
+            endAction();
+          });
+
+          btn.addEventListener('mousedown', (e) => {
+            e.preventDefault();
+            startAction();
+          });
+
+          btn.addEventListener('mouseup', (e) => {
+            e.preventDefault();
+            endAction();
+          });
+
+          btn.addEventListener('mouseleave', endAction);
+        });
+      }
+
+      spawnPiece() {
+        this.currentPiece = this.nextPiece;
+        this.nextPiece = new Piece();
+        this.lastFallTime = performance.now();
+        this.lockTimer = 0;
+
+        if (!this.canMove(0, 0, this.currentPiece.rotation)) {
+          this.gameOver();
+        }
+      }
+
+      canMove(dx, dy, newRotation = this.currentPiece.rotation) {
+        const oldX = this.currentPiece.x;
+        const oldY = this.currentPiece.y;
+        const oldRot = this.currentPiece.rotation;
+
+        this.currentPiece.x += dx;
+        this.currentPiece.y += dy;
+        this.currentPiece.rotation = newRotation;
+
+        const cells = this.currentPiece.getCells();
+        let valid = true;
+
+        for (const cell of cells) {
+          if (!this.field.isEmpty(cell.x, cell.y)) {
+            valid = false;
+            break;
+          }
+        }
+
+        this.currentPiece.x = oldX;
+        this.currentPiece.y = oldY;
+        this.currentPiece.rotation = oldRot;
+
+        return valid;
+      }
+
+      move(dx, dy) {
+        if (this.canMove(dx, dy)) {
+          this.currentPiece.x += dx;
+          this.currentPiece.y += dy;
+          this.lockTimer = 0;
+        }
+      }
+
+      rotate(dir) {
+        const newRot = (this.currentPiece.rotation + dir + 4) % 4;
+
+        if (this.canMove(0, 0, newRot)) {
+          this.currentPiece.rotation = newRot;
+          this.lockTimer = 0;
+        } else {
+          // 壁蹴り: 左右に1マスずらして試す
+          for (const kick of [[-1, 0], [1, 0], [0, -1]]) {
+            if (this.canMove(kick[0], kick[1], newRot)) {
+              this.currentPiece.x += kick[0];
+              this.currentPiece.y += kick[1];
+              this.currentPiece.rotation = newRot;
+              this.lockTimer = 0;
+              return;
+            }
+          }
+        }
+      }
+
+      hardDrop() {
+        while (this.canMove(0, 1)) {
+          this.currentPiece.y++;
+        }
+        this.lockPiece();
+      }
+
+      lockPiece() {
+        const cells = this.currentPiece.getCells();
+        this.field.lock(cells);
+        this.audio.playLock();
+
+        if (this.field.isGameOver()) {
+          this.gameOver();
+          return;
+        }
+
+        this.startChain();
+      }
+
+      startChain() {
+        this.state = 'chain_anim';
+        this.currentChain = 0;
+        this.chainTimer = 0;
+        this.processChainStep();
+      }
+
+      processChainStep() {
+        const clusters = this.field.findClusters();
+
+        if (clusters.length > 0) {
+          const erased = this.field.eraseClusters(clusters);
+          this.currentChain++;
+
+          const baseScore = erased * 10;
+          const chainBonus = this.getChainBonus(this.currentChain);
+          const earnedScore = Math.floor(baseScore * (1 + chainBonus / 10));
+          this.score += earnedScore;
+
+          if (this.currentChain > 1) {
+            this.audio.playChain(this.currentChain);
+          } else {
+            this.audio.playErase();
+          }
+
+          // おじゃまブロブ追加
+          if (this.currentChain >= 3 && this.currentChain % 2 === 1) {
+            this.field.addGarbage(Math.min(this.currentChain, 6));
+          }
+
+          this.gravityTimer = 0;
+          this.chainTimer = performance.now();
+          this.state = 'chain_anim';
+        } else {
+          this.endChain();
+        }
+      }
+
+      endChain() {
+        if (this.currentChain > 0) {
+          this.chainCount = this.currentChain;
+        }
+        this.currentChain = 0;
+        this.state = 'playing';
+        this.spawnPiece();
+      }
+
+      getChainBonus(chain) {
+        const bonuses = [0, 0, 8, 16, 32, 64, 96, 128, 160, 192];
+        return bonuses[Math.min(chain, bonuses.length - 1)] || 200;
+      }
+
+      togglePause() {
+        if (this.state === 'playing') {
+          this.state = 'paused';
+        } else if (this.state === 'paused') {
+          this.state = 'playing';
+          this.lastFallTime = performance.now();
+        }
+      }
+
+      restart() {
+        this.field.clear();
+        this.score = 0;
+        this.chainCount = 0;
+        this.currentChain = 0;
+        this.state = 'playing';
+        this.fallInterval = FALL_SPEED;
+        this.nextPiece = new Piece();
+        this.spawnPiece();
+      }
+
+      gameOver() {
+        this.state = 'gameover';
+        if (this.score > this.bestScore) {
+          this.bestScore = this.score;
+          localStorage.setItem('blobdrop_best', this.bestScore.toString());
+        }
+      }
+
+      update(now, dt) {
+        if (this.state === 'playing') {
+          if (now - this.lastFallTime >= this.fallInterval) {
+            if (this.canMove(0, 1)) {
+              this.currentPiece.y++;
+              this.lockTimer = 0;
+            } else {
+              this.lockTimer += now - this.lastFallTime;
+              if (this.lockTimer >= LOCK_DELAY) {
+                this.lockPiece();
+              }
+            }
+            this.lastFallTime = now;
+          }
+        } else if (this.state === 'chain_anim') {
+          if (now - this.chainTimer >= CHAIN_DELAY) {
+            this.gravityTimer += dt;
+            if (this.gravityTimer >= GRAVITY_DELAY) {
+              const moved = this.field.applyGravity();
+              if (moved) {
+                this.gravityTimer = 0;
+              } else {
+                this.processChainStep();
+              }
+            }
+          }
+        }
+      }
+
+      draw() {
+        const ctx = this.ctx;
+
+        // 背景
+        ctx.fillStyle = '#0f0f1e';
+        ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+
+        // フィールド枠
+        const fieldX = 80;
+        const fieldY = 120;
+        const fieldWidth = COLS * CELL_SIZE;
+        const fieldHeight = ROWS * CELL_SIZE;
+
+        ctx.fillStyle = '#1a1a2e';
+        ctx.fillRect(fieldX, fieldY, fieldWidth, fieldHeight);
+
+        // グリッド線
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.1)';
+        ctx.lineWidth = 1;
+        for (let i = 0; i <= COLS; i++) {
+          ctx.beginPath();
+          ctx.moveTo(fieldX + i * CELL_SIZE, fieldY);
+          ctx.lineTo(fieldX + i * CELL_SIZE, fieldY + fieldHeight);
+          ctx.stroke();
+        }
+        for (let i = 0; i <= ROWS; i++) {
+          ctx.beginPath();
+          ctx.moveTo(fieldX, fieldY + i * CELL_SIZE);
+          ctx.lineTo(fieldX + fieldWidth, fieldY + i * CELL_SIZE);
+          ctx.stroke();
+        }
+
+        // フィールドのブロブ
+        for (let y = BUFFER_ROWS; y < TOTAL_ROWS; y++) {
+          for (let x = 0; x < COLS; x++) {
+            if (this.field.grid[y][x]) {
+              this.drawBlob(
+                fieldX + x * CELL_SIZE,
+                fieldY + (y - BUFFER_ROWS) * CELL_SIZE,
+                this.field.grid[y][x]
+              );
+            }
+          }
+        }
+
+        // 現在のピース
+        if (this.state === 'playing') {
+          const cells = this.currentPiece.getCells();
+          for (const cell of cells) {
+            if (cell.y >= BUFFER_ROWS) {
+              this.drawBlob(
+                fieldX + cell.x * CELL_SIZE,
+                fieldY + (cell.y - BUFFER_ROWS) * CELL_SIZE,
+                cell.color,
+                0.9
+              );
+            }
+          }
+
+          // ゴーストピース
+          let ghostY = this.currentPiece.y;
+          while (this.canMove(0, ghostY - this.currentPiece.y + 1)) {
+            ghostY++;
+          }
+          if (ghostY !== this.currentPiece.y) {
+            const oldY = this.currentPiece.y;
+            this.currentPiece.y = ghostY;
+            const ghostCells = this.currentPiece.getCells();
+            this.currentPiece.y = oldY;
+
+            for (const cell of ghostCells) {
+              if (cell.y >= BUFFER_ROWS) {
+                this.drawBlob(
+                  fieldX + cell.x * CELL_SIZE,
+                  fieldY + (cell.y - BUFFER_ROWS) * CELL_SIZE,
+                  cell.color,
+                  0.2
+                );
+              }
+            }
+          }
+        }
+
+        // UI
+        ctx.fillStyle = '#fff';
+        ctx.font = 'bold 28px Arial';
+        ctx.textAlign = 'center';
+        ctx.fillText('BlobDrop', CANVAS_WIDTH / 2, 40);
+
+        ctx.font = '16px Arial';
+        ctx.textAlign = 'left';
+        ctx.fillText(`Score: ${this.score}`, 20, 80);
+        ctx.fillText(`Best: ${this.bestScore}`, 20, 100);
+
+        if (this.chainCount > 1 || this.currentChain > 1) {
+          const displayChain = Math.max(this.chainCount, this.currentChain);
+          ctx.fillStyle = '#f39c12';
+          ctx.font = 'bold 20px Arial';
+          ctx.fillText(`${displayChain} Chain!`, 20, 550);
+        }
+
+        // Next
+        ctx.fillStyle = '#fff';
+        ctx.font = '16px Arial';
+        ctx.textAlign = 'right';
+        ctx.fillText('Next', CANVAS_WIDTH - 20, 150);
+
+        const nextX = CANVAS_WIDTH - 60;
+        const nextY = 170;
+        this.drawBlob(nextX, nextY, this.nextPiece.colors[0], 1, 30);
+        this.drawBlob(nextX, nextY + 35, this.nextPiece.colors[1], 1, 30);
+
+        // オーバーレイ
+        if (this.state === 'paused') {
+          ctx.fillStyle = 'rgba(0, 0, 0, 0.7)';
+          ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+          ctx.fillStyle = '#fff';
+          ctx.font = 'bold 36px Arial';
+          ctx.textAlign = 'center';
+          ctx.fillText('PAUSED', CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2);
+          ctx.font = '18px Arial';
+          ctx.fillText('Press P to resume', CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 + 40);
+        } else if (this.state === 'gameover') {
+          ctx.fillStyle = 'rgba(0, 0, 0, 0.8)';
+          ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+          ctx.fillStyle = '#e74c3c';
+          ctx.font = 'bold 48px Arial';
+          ctx.textAlign = 'center';
+          ctx.fillText('GAME OVER', CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 - 40);
+          ctx.fillStyle = '#fff';
+          ctx.font = '20px Arial';
+          ctx.fillText(`Score: ${this.score}`, CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 + 10);
+          ctx.fillText(`Best: ${this.bestScore}`, CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 + 40);
+          ctx.font = '18px Arial';
+          ctx.fillText('Press R to restart', CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 + 80);
+        }
+      }
+
+      drawBlob(x, y, color, alpha = 1, size = CELL_SIZE) {
+        const ctx = this.ctx;
+        const padding = 2;
+        const radius = (size - padding * 2) / 2;
+        const cx = x + size / 2;
+        const cy = y + size / 2;
+
+        ctx.save();
+        ctx.globalAlpha = alpha;
+
+        // メインの円
+        const gradient = ctx.createRadialGradient(
+          cx - radius * 0.3,
+          cy - radius * 0.3,
+          0,
+          cx,
+          cy,
+          radius
+        );
+        gradient.addColorStop(0, this.lightenColor(color, 40));
+        gradient.addColorStop(1, color);
+
+        ctx.fillStyle = gradient;
+        ctx.beginPath();
+        ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+        ctx.fill();
+
+        // ハイライト
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.4)';
+        ctx.beginPath();
+        ctx.arc(cx - radius * 0.3, cy - radius * 0.3, radius * 0.3, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.restore();
+      }
+
+      lightenColor(color, percent) {
+        const num = parseInt(color.replace('#', ''), 16);
+        const amt = Math.round(2.55 * percent);
+        const R = Math.min(255, (num >> 16) + amt);
+        const G = Math.min(255, (num >> 8 & 0x00FF) + amt);
+        const B = Math.min(255, (num & 0x0000FF) + amt);
+        return '#' + (0x1000000 + R * 0x10000 + G * 0x100 + B).toString(16).slice(1);
+      }
+
+      animate(now) {
+        const dt = now - this.lastTime;
+        this.lastTime = now;
+
+        this.update(now, dt);
+        this.draw();
+
+        requestAnimationFrame((t) => this.animate(t));
+      }
+    }
+
+    // ========== 起動 ==========
+    window.addEventListener('DOMContentLoaded', () => {
+      const canvas = document.getElementById('game-canvas');
+      new Game(canvas);
+    });
+  </script>
+</body>
+</html>
